@@ -109,6 +109,7 @@ WONT = b'\xfc'
 DO = b'\xfd'
 DONT = b'\xfe'
 IAC = b'\xff'   # Interpret As Command
+NOP = b'\xf1'   # No Operation
 IAC_DOUBLED = b'\xff\xff'
 
 # selected telnet options
@@ -397,6 +398,11 @@ class Serial(SerialBase):
         self._rfc2217_port_settings = None
         self._rfc2217_options = None
         self._read_buffer = None
+        # Add heartbeat support for connection health monitoring
+        self._heartbeat_interval = 5  # seconds between heartbeat checks
+        self._last_heartbeat = time.time()
+        self._max_heartbeat_failures = 3  # consecutive failures before disconnect
+        self._heartbeat_failures = 0
         super(Serial, self).__init__(*args, **kwargs)  # must be last call in case of auto-open
 
     def open(self):
@@ -542,7 +548,12 @@ class Serial(SerialBase):
 
     def close(self):
         """Close port"""
+        if not self.is_open:
+            return
+        
         self.is_open = False
+        
+        # Close socket first to interrupt any ongoing I/O
         if self._socket:
             try:
                 self._socket.shutdown(socket.SHUT_RDWR)
@@ -550,12 +561,14 @@ class Serial(SerialBase):
             except:
                 # ignore errors.
                 pass
+            self._socket = None
+        
+        # Wait for the thread to terminate
         if self._thread:
             self._thread.join(7)  # XXX more than socket timeout
             self._thread = None
             # in case of quick reconnects, give the server some time
             time.sleep(0.3)
-        self._socket = None
 
     def from_url(self, url):
         """\
@@ -734,6 +747,21 @@ class Serial(SerialBase):
         try:
             while self.is_open:
                 try:
+                    # Check for heartbeat timeout
+                    current_time = time.time()
+                    if current_time - self._last_heartbeat > self._heartbeat_interval:
+                        # Send a NOP as heartbeat
+                        self.telnet_send_option(NOP, b'')
+                        self._heartbeat_failures += 1
+                        if self._heartbeat_failures >= self._max_heartbeat_failures:
+                            if self.logger:
+                                self.logger.warning("Heartbeat failed {} times, disconnecting".format(self._heartbeat_failures))
+                            break
+                    else:
+                        # Reset failure count if we're receiving data
+                        self._heartbeat_failures = 0
+                        self._last_heartbeat = current_time
+                    
                     data = self._socket.recv(1024)
                 except socket.timeout:
                     # just need to get out of recv form time to time to check if
@@ -743,10 +771,8 @@ class Serial(SerialBase):
                     # connection fails -> terminate loop
                     if self.logger:
                         self.logger.debug("socket error in reader thread: {}".format(e))
-                    self._read_buffer.put(None)
                     break
                 if not data:
-                    self._read_buffer.put(None)
                     break  # lost connection
                 for byte in iterbytes(data):
                     if mode == M_NORMAL:
@@ -782,6 +808,11 @@ class Serial(SerialBase):
                             # negotiation
                             telnet_command = byte
                             mode = M_NEGOTIATE
+                        elif byte == NOP:
+                            # Received heartbeat response, reset failure count
+                            self._heartbeat_failures = 0
+                            self._last_heartbeat = time.time()
+                            mode = M_NORMAL
                         else:
                             # other telnet commands
                             self._telnet_process_command(byte)
@@ -792,6 +823,24 @@ class Serial(SerialBase):
         finally:
             if self.logger:
                 self.logger.debug("read thread terminated")
+            # Ensure connection is properly closed and state is updated
+            if self.is_open:
+                self.is_open = False
+                # Cleanup resources
+                if self._socket:
+                    try:
+                        self._socket.shutdown(socket.SHUT_RDWR)
+                        self._socket.close()
+                    except:
+                        # ignore errors
+                        pass
+                    self._socket = None
+                # Put None in read buffer to notify other methods of connection loss
+                if self._read_buffer:
+                    try:
+                        self._read_buffer.put(None, timeout=0.1)
+                    except:
+                        pass
 
     # - incoming telnet commands and options
 

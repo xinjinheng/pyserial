@@ -536,16 +536,37 @@ class Serial(SerialBase, PlatformSpecific):
     def close(self):
         """Close port"""
         if self.is_open:
-            if self.fd is not None:
-                os.close(self.fd)
-                self.fd = None
-                os.close(self.pipe_abort_read_w)
-                os.close(self.pipe_abort_read_r)
-                os.close(self.pipe_abort_write_w)
-                os.close(self.pipe_abort_write_r)
-                self.pipe_abort_read_r, self.pipe_abort_read_w = None, None
-                self.pipe_abort_write_r, self.pipe_abort_write_w = None, None
-            self.is_open = False
+            try:
+                if self.fd is not None:
+                    os.close(self.fd)
+                    self.fd = None
+            finally:
+                # Always close the pipes, even if closing the fd fails
+                if self.pipe_abort_read_w is not None:
+                    try:
+                        os.close(self.pipe_abort_read_w)
+                    except:
+                        pass
+                    self.pipe_abort_read_w = None
+                if self.pipe_abort_read_r is not None:
+                    try:
+                        os.close(self.pipe_abort_read_r)
+                    except:
+                        pass
+                    self.pipe_abort_read_r = None
+                if self.pipe_abort_write_w is not None:
+                    try:
+                        os.close(self.pipe_abort_write_w)
+                    except:
+                        pass
+                    self.pipe_abort_write_w = None
+                if self.pipe_abort_write_r is not None:
+                    try:
+                        os.close(self.pipe_abort_write_r)
+                    except:
+                        pass
+                    self.pipe_abort_write_r = None
+                self.is_open = False
 
     #  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -
 
