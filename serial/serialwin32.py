@@ -342,6 +342,8 @@ class Serial(SerialBase):
         Flush of file like objects. In this case, wait until all data
         is written.
         """
+        if not self.is_open:
+            raise PortNotOpenError()
         while self.out_waiting:
             time.sleep(0.05)
         # XXX could also use WaitCommEvent with mask EV_TXEMPTY, but it would
@@ -352,16 +354,24 @@ class Serial(SerialBase):
         """Clear input buffer, discarding all that is in the buffer."""
         if not self.is_open:
             raise PortNotOpenError()
-        win32.PurgeComm(self._port_handle, win32.PURGE_RXCLEAR | win32.PURGE_RXABORT)
+        try:
+            win32.PurgeComm(self._port_handle, win32.PURGE_RXCLEAR | win32.PURGE_RXABORT)
+        except win32.error:
+            # Handle case where port has been closed unexpectedly
+            raise PortNotOpenError()
 
     def reset_output_buffer(self):
-        """\
+        """
         Clear output buffer, aborting the current output and discarding all
         that is in the buffer.
         """
         if not self.is_open:
             raise PortNotOpenError()
-        win32.PurgeComm(self._port_handle, win32.PURGE_TXCLEAR | win32.PURGE_TXABORT)
+        try:
+            win32.PurgeComm(self._port_handle, win32.PURGE_TXCLEAR | win32.PURGE_TXABORT)
+        except win32.error:
+            # Handle case where port has been closed unexpectedly
+            raise PortNotOpenError()
 
     def _update_break_state(self):
         """Set break: Controls TXD. When active, to transmitting is possible."""

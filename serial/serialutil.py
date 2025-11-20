@@ -581,14 +581,19 @@ class SerialBase(io.RawIOBase):
     #  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -
 
     def send_break(self, duration=0.25):
-        """\
+        """
         Send break condition. Timed, returns to idle state after given
         duration.
         """
         if not self.is_open:
             raise PortNotOpenError()
+        start_time = time.time()
         self.break_condition = True
-        time.sleep(duration)
+        while time.time() - start_time < duration:
+            # Check if the port is still open during the break condition
+            if not self.is_open:
+                raise PortNotOpenError()
+            time.sleep(0.01)  # Small sleep to avoid busy looping
         self.break_condition = False
 
     #  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -
