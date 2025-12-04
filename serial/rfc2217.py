@@ -78,6 +78,19 @@ import serial
 from serial.serialutil import SerialBase, SerialException, to_bytes, \
     iterbytes, PortNotOpenError, Timeout
 
+# 自定义异常类
+class RFC2217ConnectionError(SerialException):
+    """RFC2217连接相关错误"""
+    pass
+
+class RFC2217TimeoutError(SerialException):
+    """RFC2217超时错误"""
+    pass
+
+class RFC2217ReconnectError(SerialException):
+    """RFC2217重连错误"""
+    pass
+
 # port string is expected to be something like this:
 # rfc2217://host:port
 # host may be an IP or including domain, whatever.
@@ -397,6 +410,28 @@ class Serial(SerialBase):
         self._rfc2217_port_settings = None
         self._rfc2217_options = None
         self._read_buffer = None
+        
+        # 新增配置参数
+        self._connect_timeout = 5.0
+        self._read_write_timeout = 30.0
+        self._command_response_timeout = 5.0
+        self._max_reconnect_attempts = 3
+        self._reconnect_delay = 2.0
+        self._reconnect_strategy = 'exponential'  # 'exponential' or 'fixed'
+        self._heartbeat_interval = 10.0
+        self._idle_timeout = 0.0  # 0表示禁用
+        self._last_activity_time = time.time()
+        self._is_reconnecting = False
+        self._reconnect_lock = threading.Lock()
+        self._config_cache = None
+        self._control_signals = {'rts': False, 'dtr': False}
+        
+        # 心跳和空闲超时线程
+        self._heartbeat_thread = None
+        self._idle_timeout_thread = None
+        self._stop_heartbeat = False
+        self._stop_idle_timeout = False
+        
         super(Serial, self).__init__(*args, **kwargs)  # must be last call in case of auto-open
 
     def open(self):
@@ -412,89 +447,270 @@ class Serial(SerialBase):
             raise SerialException("Port must be configured before it can be used.")
         if self.is_open:
             raise SerialException("Port is already open.")
-        try:
-            self._socket = socket.create_connection(self.from_url(self.portstr), timeout=5)  # XXX good value?
-            self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except Exception as msg:
-            self._socket = None
-            raise SerialException("Could not open port {}: {}".format(self.portstr, msg))
+        
+        attempt = 0
+        last_exception = None
+        
+        while attempt <= self._max_reconnect_attempts:
+            try:
+                if self.logger:
+                    self.logger.info(f"尝试连接到 {self.portstr} (第 {attempt + 1}/{self._max_reconnect_attempts + 1} 次)")
+                
+                # 创建socket连接
+                self._socket = socket.create_connection(self.from_url(self.portstr), timeout=self._connect_timeout)
+                self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                
+                if self.logger:
+                    self.logger.info(f"成功连接到 {self.portstr}")
+                
+                # 使用线程安全队列作为缓冲区
+                self._read_buffer = Queue.Queue()
+                # 确保用户写入不会干扰内部telnet/rfc2217选项
+                self._write_lock = threading.Lock()
+                
+                # 必须的选项
+                mandadory_options = [
+                    TelnetOption(self, 'we-BINARY', BINARY, WILL, WONT, DO, DONT, INACTIVE),
+                    TelnetOption(self, 'we-RFC2217', COM_PORT_OPTION, WILL, WONT, DO, DONT, REQUESTED),
+                ]
+                
+                # 所有支持的telnet选项
+                self._telnet_options = [
+                    TelnetOption(self, 'ECHO', ECHO, DO, DONT, WILL, WONT, REQUESTED),
+                    TelnetOption(self, 'we-SGA', SGA, WILL, WONT, DO, DONT, REQUESTED),
+                    TelnetOption(self, 'they-SGA', SGA, DO, DONT, WILL, WONT, REQUESTED),
+                    TelnetOption(self, 'they-BINARY', BINARY, DO, DONT, WILL, WONT, INACTIVE),
+                    TelnetOption(self, 'they-RFC2217', COM_PORT_OPTION, DO, DONT, WILL, WONT, REQUESTED),
+                ] + mandadory_options
+                
+                # RFC 2217特定状态
+                # COM端口设置
+                self._rfc2217_port_settings = {
+                    'baudrate': TelnetSubnegotiation(self, 'baudrate', SET_BAUDRATE, SERVER_SET_BAUDRATE),
+                    'datasize': TelnetSubnegotiation(self, 'datasize', SET_DATASIZE, SERVER_SET_DATASIZE),
+                    'parity':   TelnetSubnegotiation(self, 'parity',   SET_PARITY,   SERVER_SET_PARITY),
+                    'stopsize': TelnetSubnegotiation(self, 'stopsize', SET_STOPSIZE, SERVER_SET_STOPSIZE),
+                }
+                
+                # 合并所有子协商对象到一个字典中以便访问
+                self._rfc2217_options = {
+                    'purge':    TelnetSubnegotiation(self, 'purge',    PURGE_DATA,   SERVER_PURGE_DATA),
+                    'control':  TelnetSubnegotiation(self, 'control',  SET_CONTROL,  SERVER_SET_CONTROL),
+                }
+                self._rfc2217_options.update(self._rfc2217_port_settings)
+                
+                # 缓存服务器发送的线路和调制解调器状态
+                self._linestate = 0
+                self._modemstate = None
+                self._modemstate_timeout = Timeout(-1)
+                # RFC 2217服务器和客户端之间的流控制
+                self._remote_suspend_flow = False
 
-        # use a thread save queue as buffer. it also simplifies implementing
-        # the read timeout
-        self._read_buffer = Queue.Queue()
-        # to ensure that user writes does not interfere with internal
-        # telnet/rfc2217 options establish a lock
-        self._write_lock = threading.Lock()
-        # name the following separately so that, below, a check can be easily done
-        mandadory_options = [
-            TelnetOption(self, 'we-BINARY', BINARY, WILL, WONT, DO, DONT, INACTIVE),
-            TelnetOption(self, 'we-RFC2217', COM_PORT_OPTION, WILL, WONT, DO, DONT, REQUESTED),
-        ]
-        # all supported telnet options
-        self._telnet_options = [
-            TelnetOption(self, 'ECHO', ECHO, DO, DONT, WILL, WONT, REQUESTED),
-            TelnetOption(self, 'we-SGA', SGA, WILL, WONT, DO, DONT, REQUESTED),
-            TelnetOption(self, 'they-SGA', SGA, DO, DONT, WILL, WONT, REQUESTED),
-            TelnetOption(self, 'they-BINARY', BINARY, DO, DONT, WILL, WONT, INACTIVE),
-            TelnetOption(self, 'they-RFC2217', COM_PORT_OPTION, DO, DONT, WILL, WONT, REQUESTED),
-        ] + mandadory_options
-        # RFC 2217 specific states
-        # COM port settings
-        self._rfc2217_port_settings = {
-            'baudrate': TelnetSubnegotiation(self, 'baudrate', SET_BAUDRATE, SERVER_SET_BAUDRATE),
-            'datasize': TelnetSubnegotiation(self, 'datasize', SET_DATASIZE, SERVER_SET_DATASIZE),
-            'parity':   TelnetSubnegotiation(self, 'parity',   SET_PARITY,   SERVER_SET_PARITY),
-            'stopsize': TelnetSubnegotiation(self, 'stopsize', SET_STOPSIZE, SERVER_SET_STOPSIZE),
+                self.is_open = True
+                self._thread = threading.Thread(target=self._telnet_read_loop)
+                self._thread.daemon = True
+                self._thread.setName('pySerial RFC 2217 reader thread for {}'.format(self._port))
+                self._thread.start()
+
+                try:    # 必须清理如果打开失败
+                    # 协商Telnet/RFC 2217 -> 发送初始请求
+                    for option in self._telnet_options:
+                        if option.state is REQUESTED:
+                            self.telnet_send_option(option.send_yes, option.option)
+                    
+                    # 等待重要选项协商完成
+                    timeout = Timeout(self._command_response_timeout)
+                    while not timeout.expired():
+                        time.sleep(0.05)    # 防止100% CPU负载
+                        if sum(o.active for o in mandadory_options) == sum(o.state != INACTIVE for o in mandadory_options):
+                            break
+                    else:
+                        raise SerialException(
+                            "Remote does not seem to support RFC2217 or BINARY mode {!r}".format(mandadory_options))
+                    
+                    if self.logger:
+                        self.logger.info("Negotiated options: {}".format(self._telnet_options))
+
+                    # 配置端口
+                    self._reconfigure_port()
+                    
+                    # 保存配置到缓存
+                    self._save_config_to_cache()
+                    
+                    # 恢复控制信号状态
+                    self._restore_control_signals()
+                    
+                    # 所有设置完成，开始清理
+                    if not self._dsrdtr:
+                        self._update_dtr_state()
+                    if not self._rtscts:
+                        self._update_rts_state()
+                    self.reset_input_buffer()
+                    self.reset_output_buffer()
+                    
+                    # 启动心跳和空闲超时线程
+                    self._start_heartbeat()
+                    self._start_idle_timeout()
+                    
+                    self._last_activity_time = time.time()
+                    
+                    if self.logger:
+                        self.logger.info("连接成功建立")
+                    
+                    return
+                    
+                except:
+                    self.close()
+                    raise
+                    
+            except (socket.error, SerialException) as e:
+                last_exception = e
+                attempt += 1
+                
+                if self.logger:
+                    self.logger.error(f"连接失败: {e}")
+                
+                # 关闭socket
+                if self._socket:
+                    try:
+                        self._socket.close()
+                    except Exception as close_e:
+                        if self.logger:
+                            self.logger.warning(f"关闭socket时出错: {close_e}")
+                    self._socket = None
+                
+                # 如果不是最后一次尝试，等待重连
+                if attempt <= self._max_reconnect_attempts:
+                    delay = self._calculate_reconnect_delay(attempt)
+                    if self.logger:
+                        self.logger.info(f"将在 {delay:.2f} 秒后尝试重连")
+                    time.sleep(delay)
+        
+        # 所有重连尝试都失败
+        raise RFC2217ReconnectError(f"所有重连尝试失败 (最大 {self._max_reconnect_attempts} 次): {last_exception}")
+
+    def _reconnect(self):
+        """尝试重新连接到服务器"""
+        if self.logger:
+            self.logger.info("开始重新连接...")
+        
+        # 保存当前配置
+        current_config = {
+            'baudrate': self._baudrate,
+            'bytesize': self._bytesize,
+            'parity': self._parity,
+            'stopbits': self._stopbits,
+            'timeout': self._timeout,
+            'write_timeout': self._write_timeout,
+            'xonxoff': self._xonxoff,
+            'rtscts': self._rtscts,
+            'dsrdtr': self._dsrdtr,
+            'interCharTimeout': self._interCharTimeout,
         }
-        # There are more subnegotiation objects, combine all in one dictionary
-        # for easy access
-        self._rfc2217_options = {
-            'purge':    TelnetSubnegotiation(self, 'purge',    PURGE_DATA,   SERVER_PURGE_DATA),
-            'control':  TelnetSubnegotiation(self, 'control',  SET_CONTROL,  SERVER_SET_CONTROL),
+        
+        # 保存当前控制信号状态
+        current_controls = {
+            'rts': self.rts,
+            'dtr': self.dtr,
+            'break_condition': self.break_condition,
         }
-        self._rfc2217_options.update(self._rfc2217_port_settings)
-        # cache for line and modem states that the server sends to us
-        self._linestate = 0
-        self._modemstate = None
-        self._modemstate_timeout = Timeout(-1)
-        # RFC 2217 flow control between server and client
-        self._remote_suspend_flow = False
+        
+        # 关闭当前连接
+        self.close()
+        
+        # 重新打开连接
+        self.open()
+        
+        # 恢复配置
+        self._reconfigure_port()
+        
+        # 恢复控制信号状态
+        self.rts = current_controls['rts']
+        self.dtr = current_controls['dtr']
+        self.break_condition = current_controls['break_condition']
+        
+        if self.logger:
+            self.logger.info("重新连接成功")
 
-        self.is_open = True
-        self._thread = threading.Thread(target=self._telnet_read_loop)
-        self._thread.daemon = True
-        self._thread.setName('pySerial RFC 2217 reader thread for {}'.format(self._port))
-        self._thread.start()
+    def _start_heartbeat(self):
+        """启动心跳线程"""
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            return
+        
+        self._heartbeat_stop_event = threading.Event()
+        self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop)
+        self._heartbeat_thread.daemon = True
+        self._heartbeat_thread.start()
+        
+        if self.logger:
+            self.logger.debug("心跳线程已启动")
 
-        try:    # must clean-up if open fails
-            # negotiate Telnet/RFC 2217 -> send initial requests
-            for option in self._telnet_options:
-                if option.state is REQUESTED:
-                    self.telnet_send_option(option.send_yes, option.option)
-            # now wait until important options are negotiated
-            timeout = Timeout(self._network_timeout)
-            while not timeout.expired():
-                time.sleep(0.05)    # prevent 100% CPU load
-                if sum(o.active for o in mandadory_options) == sum(o.state != INACTIVE for o in mandadory_options):
+    def _heartbeat_loop(self):
+        """心跳循环，定期发送数据以保持连接活跃"""
+        while not self._heartbeat_stop_event.is_set():
+            try:
+                # 发送一个小的心跳数据包
+                self._internal_raw_write(b'\x00')  # 发送一个空字节作为心跳
+                self._last_activity_time = time.time()
+                
+                if self.logger:
+                    self.logger.debug("发送心跳数据包")
+                
+                # 等待心跳间隔
+                self._heartbeat_stop_event.wait(self._heartbeat_interval)
+            except (SerialException, socket.error, OSError) as e:
+                if self.logger:
+                    self.logger.warning(f"心跳发送失败: {e}")
+                # 心跳失败，可能需要重新连接
+                break
+        
+        if self.logger:
+            self.logger.debug("心跳线程已停止")
+
+    def _start_idle_timeout(self):
+        """启动空闲超时线程"""
+        if self._idle_timeout_thread and self._idle_timeout_thread.is_alive():
+            return
+        
+        self._idle_timeout_stop_event = threading.Event()
+        self._idle_timeout_thread = threading.Thread(target=self._idle_timeout_loop)
+        self._idle_timeout_thread.daemon = True
+        self._idle_timeout_thread.start()
+        
+        if self.logger:
+            self.logger.debug("空闲超时线程已启动")
+
+    def _idle_timeout_loop(self):
+        """空闲超时循环，检测连接是否长时间没有活动"""
+        while not self._idle_timeout_stop_event.is_set():
+            try:
+                # 检查是否超过空闲超时时间
+                if time.time() - self._last_activity_time > self._idle_timeout:
+                    if self.logger:
+                        self.logger.warning(f"连接空闲超时 ({self._idle_timeout} 秒)")
+                    # 空闲超时，关闭连接
+                    self.close()
                     break
-            else:
-                raise SerialException(
-                    "Remote does not seem to support RFC2217 or BINARY mode {!r}".format(mandadory_options))
-            if self.logger:
-                self.logger.info("Negotiated options: {}".format(self._telnet_options))
+                
+                # 等待检查间隔
+                self._idle_timeout_stop_event.wait(1)  # 每秒检查一次
+            except Exception as e:
+                if self.logger:
+                    self.logger.warning(f"空闲超时检查失败: {e}")
+                break
+        
+        if self.logger:
+            self.logger.debug("空闲超时线程已停止")
 
-            # fine, go on, set RFC 2217 specific things
-            self._reconfigure_port()
-            # all things set up get, now a clean start
-            if not self._dsrdtr:
-                self._update_dtr_state()
-            if not self._rtscts:
-                self._update_rts_state()
-            self.reset_input_buffer()
-            self.reset_output_buffer()
-        except:
-            self.close()
-            raise
+    def _calculate_reconnect_delay(self, attempt):
+        """计算重连延迟，支持指数退避和固定延迟策略"""
+        if self._reconnect_strategy == 'exponential':
+            delay = self._reconnect_delay * (2 ** attempt)
+        else:
+            delay = self._reconnect_delay
+        
+        # 限制最大延迟为60秒
+        return min(delay, 60)
 
     def _reconfigure_port(self):
         """Set communication parameters on opened port."""
@@ -543,6 +759,26 @@ class Serial(SerialBase):
     def close(self):
         """Close port"""
         self.is_open = False
+        
+        # 停止心跳线程
+        if self._heartbeat_stop_event:
+            self._heartbeat_stop_event.set()
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(1)
+            self._heartbeat_thread = None
+            if self.logger:
+                self.logger.debug("心跳线程已关闭")
+        
+        # 停止空闲超时线程
+        if self._idle_timeout_stop_event:
+            self._idle_timeout_stop_event.set()
+        if self._idle_timeout_thread and self._idle_timeout_thread.is_alive():
+            self._idle_timeout_thread.join(1)
+            self._idle_timeout_thread = None
+            if self.logger:
+                self.logger.debug("空闲超时线程已关闭")
+        
+        # 关闭socket
         if self._socket:
             try:
                 self._socket.shutdown(socket.SHUT_RDWR)
@@ -550,12 +786,17 @@ class Serial(SerialBase):
             except:
                 # ignore errors.
                 pass
+            self._socket = None
+        
+        # 等待读取线程结束
         if self._thread:
             self._thread.join(7)  # XXX more than socket timeout
             self._thread = None
             # in case of quick reconnects, give the server some time
             time.sleep(0.3)
-        self._socket = None
+        
+        if self.logger:
+            self.logger.info("连接已关闭")
 
     def from_url(self, url):
         """\
@@ -565,8 +806,8 @@ class Serial(SerialBase):
         parts = urlparse.urlsplit(url)
         if parts.scheme != "rfc2217":
             raise SerialException(
-                'expected a string in the form '
-                '"rfc2217://<host>:<port>[?option[&option...]]": '
+                'expected a string in the form '\
+                '"rfc2217://<host>:<port>[?option[&option...]]": '\
                 'not starting with rfc2217:// ({!r})'.format(parts.scheme))
         try:
             # process options now, directly altering self
@@ -582,6 +823,26 @@ class Serial(SerialBase):
                     self._poll_modem_state = True
                 elif option == 'timeout':
                     self._network_timeout = float(values[0])
+                # 新增配置参数
+                elif option == 'connect_timeout':
+                    self._connect_timeout = float(values[0])
+                elif option == 'read_write_timeout':
+                    self._read_write_timeout = float(values[0])
+                elif option == 'command_response_timeout':
+                    self._command_response_timeout = float(values[0])
+                elif option == 'max_reconnect':
+                    self._max_reconnect_attempts = int(values[0])
+                elif option == 'reconnect_delay':
+                    self._reconnect_delay = float(values[0])
+                elif option == 'reconnect_strategy':
+                    strategy = values[0].lower()
+                    if strategy not in ['exponential', 'fixed']:
+                        raise ValueError('Invalid reconnect strategy: {!r}'.format(strategy))
+                    self._reconnect_strategy = strategy
+                elif option == 'heartbeat':
+                    self._heartbeat_interval = float(values[0])
+                elif option == 'idle_timeout':
+                    self._idle_timeout = float(values[0])
                 else:
                     raise ValueError('unknown option: {!r}'.format(option))
             if not 0 <= parts.port < 65536:
@@ -609,21 +870,58 @@ class Serial(SerialBase):
         """
         if not self.is_open:
             raise PortNotOpenError()
-        data = bytearray()
-        try:
-            timeout = Timeout(self._timeout)
-            while len(data) < size:
-                if self._thread is None or not self._thread.is_alive():
-                    raise SerialException('connection failed (reader thread died)')
-                buf = self._read_buffer.get(True, timeout.time_left())
-                if buf is None:
-                    return bytes(data)
-                data += buf
-                if timeout.expired():
-                    break
-        except Queue.Empty:  # -> timeout
-            pass
-        return bytes(data)
+        
+        attempt = 0
+        max_attempts = self._max_reconnect_attempts + 1
+        
+        while attempt < max_attempts:
+            try:
+                data = bytearray()
+                timeout = Timeout(self._read_write_timeout or self._timeout)
+                
+                while len(data) < size:
+                    if self._thread is None or not self._thread.is_alive():
+                        raise SerialException('connection failed (reader thread died)')
+                    
+                    time_left = timeout.time_left()
+                    if time_left is not None and time_left <= 0:
+                        break
+                    
+                    try:
+                        buf = self._read_buffer.get(True, time_left)
+                    except Queue.Empty:
+                        # 队列超时，返回已读取的数据
+                        return bytes(data)
+                    
+                    if buf is None:
+                        return bytes(data)
+                    
+                    data += buf
+                    
+                    # 更新活动时间
+                    self._last_activity_time = time.time()
+                
+                return bytes(data)
+                
+            except (SerialException, socket.error) as e:
+                attempt += 1
+                
+                if self.logger:
+                    self.logger.error(f"读取失败 (第 {attempt}/{max_attempts} 次): {e}")
+                
+                # 如果不是最后一次尝试，尝试重连
+                if attempt < max_attempts:
+                    if self._handle_connection_failure():
+                        if self.logger:
+                            self.logger.info("重连成功，继续读取")
+                        # 重连成功，继续读取
+                        continue
+                    else:
+                        if self.logger:
+                            self.logger.warning("重连失败，终止读取")
+                
+                # 所有尝试都失败，抛出异常
+                raise RFC2217ConnectionError(f"读取失败，所有重连尝试失败: {e}")
 
     def write(self, data):
         """\
@@ -633,12 +931,56 @@ class Serial(SerialBase):
         """
         if not self.is_open:
             raise PortNotOpenError()
-        with self._write_lock:
+        
+        attempt = 0
+        max_attempts = self._max_reconnect_attempts + 1
+        
+        while attempt < max_attempts:
             try:
-                self._socket.sendall(to_bytes(data).replace(IAC, IAC_DOUBLED))
-            except socket.error as e:
-                raise SerialException("connection failed (socket error): {}".format(e))
-        return len(data)
+                with self._write_lock:
+                    if self._socket is None:
+                        raise SerialException('connection is closed')
+                    
+                    # 设置写入超时
+                    if self._read_write_timeout is not None:
+                        self._socket.settimeout(self._read_write_timeout)
+                    
+                    self._socket.sendall(to_bytes(data).replace(IAC, IAC_DOUBLED))
+                    
+                    # 恢复默认超时
+                    if self._read_write_timeout is not None:
+                        self._socket.settimeout(None)
+                
+                # 更新活动时间
+                self._last_activity_time = time.time()
+                
+                return len(data)
+                
+            except (SerialException, socket.error, socket.timeout) as e:
+                attempt += 1
+                
+                if self.logger:
+                    if isinstance(e, socket.timeout):
+                        self.logger.error(f"写入超时 (第 {attempt}/{max_attempts} 次): {e}")
+                    else:
+                        self.logger.error(f"写入失败 (第 {attempt}/{max_attempts} 次): {e}")
+                
+                # 如果不是最后一次尝试，尝试重连
+                if attempt < max_attempts:
+                    if self._handle_connection_failure():
+                        if self.logger:
+                            self.logger.info("重连成功，继续写入")
+                        # 重连成功，继续写入
+                        continue
+                    else:
+                        if self.logger:
+                            self.logger.warning("重连失败，终止写入")
+                
+                # 所有尝试都失败，抛出异常
+                if isinstance(e, socket.timeout):
+                    raise RFC2217TimeoutError(f"写入超时，所有重连尝试失败: {e}")
+                else:
+                    raise RFC2217ConnectionError(f"写入失败，所有重连尝试失败: {e}")
 
     def reset_input_buffer(self):
         """Clear input buffer, discarding all that is in the buffer."""
@@ -871,21 +1213,59 @@ class Serial(SerialBase):
         Send purge request to the remote.
         (PURGE_RECEIVE_BUFFER / PURGE_TRANSMIT_BUFFER / PURGE_BOTH_BUFFERS)
         """
-        item = self._rfc2217_options['purge']
-        item.set(value)  # transmit desired purge type
-        item.wait(self._network_timeout)  # wait for acknowledge from the server
+        for attempt in range(self._max_reconnect_attempts + 1):
+            try:
+                if self.logger:
+                    self.logger.debug('purge: %r (attempt %d)', value, attempt + 1)
+                item = self._rfc2217_options['purge']
+                item.set(value)  # transmit desired purge type
+                item.wait(self._command_response_timeout)  # wait for acknowledge from the server
+                self._last_activity_time = time.time()
+                return
+            except (SerialException, socket.error, OSError) as e:
+                if self.logger:
+                    self.logger.warning('purge failed: %s, attempting reconnect...', e)
+                if attempt >= self._max_reconnect_attempts:
+                    raise RFC2217ReconnectError(f'Failed to purge after {self._max_reconnect_attempts + 1} attempts: {e}')
+                # Reconnect
+                self._reconnect()
+                # Exponential backoff
+                if self._reconnect_strategy == 'exponential':
+                    delay = self._reconnect_delay * (2 ** attempt)
+                else:
+                    delay = self._reconnect_delay
+                time.sleep(min(delay, 60))  # Cap delay at 60 seconds
 
     def rfc2217_set_control(self, value):
         """transmit change of control line to remote"""
-        item = self._rfc2217_options['control']
-        item.set(value)  # transmit desired control type
-        if self._ignore_set_control_answer:
-            # answers are ignored when option is set. compatibility mode for
-            # servers that answer, but not the expected one... (or no answer
-            # at all) i.e. sredird
-            time.sleep(0.1)  # this helps getting the unit tests passed
-        else:
-            item.wait(self._network_timeout)  # wait for acknowledge from the server
+        for attempt in range(self._max_reconnect_attempts + 1):
+            try:
+                if self.logger:
+                    self.logger.debug('set control: %r (attempt %d)', value, attempt + 1)
+                item = self._rfc2217_options['control']
+                item.set(value)  # transmit desired control type
+                if self._ignore_set_control_answer:
+                    # answers are ignored when option is set. compatibility mode for
+                    # servers that answer, but not the expected one... (or no answer
+                    # at all) i.e. sredird
+                    time.sleep(0.1)  # this helps getting the unit tests passed
+                else:
+                    item.wait(self._command_response_timeout)  # wait for acknowledge from the server
+                self._last_activity_time = time.time()
+                return
+            except (SerialException, socket.error, OSError) as e:
+                if self.logger:
+                    self.logger.warning('set control failed: %s, attempting reconnect...', e)
+                if attempt >= self._max_reconnect_attempts:
+                    raise RFC2217ReconnectError(f'Failed to set control after {self._max_reconnect_attempts + 1} attempts: {e}')
+                # Reconnect
+                self._reconnect()
+                # Exponential backoff
+                if self._reconnect_strategy == 'exponential':
+                    delay = self._reconnect_delay * (2 ** attempt)
+                else:
+                    delay = self._reconnect_delay
+                time.sleep(min(delay, 60))  # Cap delay at 60 seconds
 
     def rfc2217_flow_server_ready(self):
         """\
@@ -902,33 +1282,49 @@ class Serial(SerialBase):
         status lines, one after the other is queried by the user (CTS, DSR
         etc.)
         """
-        # active modem state polling enabled? is the value fresh enough?
-        if self._poll_modem_state and self._modemstate_timeout.expired():
-            if self.logger:
-                self.logger.debug('polling modem state')
-            # when it is older, request an update
-            self.rfc2217_send_subnegotiation(NOTIFY_MODEMSTATE)
-            timeout = Timeout(self._network_timeout)
-            while not timeout.expired():
-                time.sleep(0.05)    # prevent 100% CPU load
-                # when expiration time is updated, it means that there is a new
-                # value
-                if not self._modemstate_timeout.expired():
-                    break
-            else:
+        for attempt in range(self._max_reconnect_attempts + 1):
+            try:
+                # active modem state polling enabled? is the value fresh enough?
+                if self._poll_modem_state and self._modemstate_timeout.expired():
+                    if self.logger:
+                        self.logger.debug('polling modem state (attempt %d)', attempt + 1)
+                    # when it is older, request an update
+                    self.rfc2217_send_subnegotiation(NOTIFY_MODEMSTATE)
+                    timeout = Timeout(self._command_response_timeout)
+                    while not timeout.expired():
+                        time.sleep(0.05)    # prevent 100% CPU load
+                        # when expiration time is updated, it means that there is a new
+                        # value
+                        if not self._modemstate_timeout.expired():
+                            break
+                    else:
+                        if self.logger:
+                            self.logger.warning('poll for modem state failed')
+                    # even when there is a timeout, do not generate an error just
+                    # return the last known value. this way we can support buggy
+                    # servers that do not respond to polls, but send automatic
+                    # updates.
+                if self._modemstate is not None:
+                    if self.logger:
+                        self.logger.debug('using cached modem state')
+                    self._last_activity_time = time.time()
+                    return self._modemstate
+                else:
+                    # never received a notification from the server
+                    raise SerialException("remote sends no NOTIFY_MODEMSTATE")
+            except (SerialException, socket.error, OSError) as e:
                 if self.logger:
-                    self.logger.warning('poll for modem state failed')
-            # even when there is a timeout, do not generate an error just
-            # return the last known value. this way we can support buggy
-            # servers that do not respond to polls, but send automatic
-            # updates.
-        if self._modemstate is not None:
-            if self.logger:
-                self.logger.debug('using cached modem state')
-            return self._modemstate
-        else:
-            # never received a notification from the server
-            raise SerialException("remote sends no NOTIFY_MODEMSTATE")
+                    self.logger.warning('get modem state failed: %s, attempting reconnect...', e)
+                if attempt >= self._max_reconnect_attempts:
+                    raise RFC2217ReconnectError(f'Failed to get modem state after {self._max_reconnect_attempts + 1} attempts: {e}')
+                # Reconnect
+                self._reconnect()
+                # Exponential backoff
+                if self._reconnect_strategy == 'exponential':
+                    delay = self._reconnect_delay * (2 ** attempt)
+                else:
+                    delay = self._reconnect_delay
+                time.sleep(min(delay, 60))  # Cap delay at 60 seconds
 
 
 #############################################################################
