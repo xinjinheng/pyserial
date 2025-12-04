@@ -78,6 +78,15 @@ import serial
 from serial.serialutil import SerialBase, SerialException, to_bytes, \
     iterbytes, PortNotOpenError, Timeout
 
+# 新增的异常类
+class RFC2217ConnectionError(SerialException):
+    """RFC2217连接相关错误"""
+    pass
+
+class RFC2217TimeoutError(SerialException):
+    """RFC2217超时错误"""
+    pass
+
 # port string is expected to be something like this:
 # rfc2217://host:port
 # host may be an IP or including domain, whatever.
@@ -393,10 +402,26 @@ class Serial(SerialBase):
         self._ignore_set_control_answer = False
         self._poll_modem_state = False
         self._network_timeout = 3
+        # 新增的配置参数
+        self._connect_timeout = 5
+        self._read_write_timeout = None
+        self._command_response_timeout = 3
+        self._max_reconnect_attempts = 0
+        self._reconnect_delay = 2
+        self._reconnect_strategy = 'fixed'  # 'fixed' 或 'exponential'
+        self._heartbeat_interval = 0
+        self._idle_timeout = 0
+        
         self._telnet_options = None
         self._rfc2217_port_settings = None
         self._rfc2217_options = None
         self._read_buffer = None
+        # 重连相关属性
+        self._reconnect_attempt = 0
+        self._last_activity_time = time.time()
+        self._heartbeat_thread = None
+        self._idle_timer_thread = None
+        
         super(Serial, self).__init__(*args, **kwargs)  # must be last call in case of auto-open
 
     def open(self):
@@ -408,16 +433,42 @@ class Serial(SerialBase):
         self._ignore_set_control_answer = False
         self._poll_modem_state = False
         self._network_timeout = 3
+        self._reconnect_attempt = 0
+        
         if self._port is None:
             raise SerialException("Port must be configured before it can be used.")
         if self.is_open:
             raise SerialException("Port is already open.")
-        try:
-            self._socket = socket.create_connection(self.from_url(self.portstr), timeout=5)  # XXX good value?
-            self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except Exception as msg:
-            self._socket = None
-            raise SerialException("Could not open port {}: {}".format(self.portstr, msg))
+        
+        while True:
+            try:
+                self._socket = socket.create_connection(self.from_url(self.portstr), timeout=self._connect_timeout)
+                self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                
+                # 连接成功后，启动心跳和空闲定时器
+                if self._heartbeat_interval > 0:
+                    self._start_heartbeat()
+                if self._idle_timeout > 0:
+                    self._start_idle_timer()
+                
+                break  # 连接成功，退出循环
+            except Exception as msg:
+                self._socket = None
+                if self._reconnect_attempt < self._max_reconnect_attempts:
+                    self._reconnect_attempt += 1
+                    delay = self._reconnect_delay
+                    if self._reconnect_strategy == 'exponential':
+                        delay = self._reconnect_delay * (2 ** (self._reconnect_attempt - 1))
+                    
+                    if self.logger:
+                        self.logger.warning("Connection failed, attempt {} of {}: {}".format(
+                            self._reconnect_attempt, self._max_reconnect_attempts, msg))
+                        self.logger.info("Reconnecting in {:.1f} seconds...".format(delay))
+                    
+                    time.sleep(delay)
+                else:
+                    raise RFC2217ConnectionError("Could not open port {} after {} attempts: {}".format(
+                        self.portstr, self._max_reconnect_attempts + 1, msg))
 
         # use a thread save queue as buffer. it also simplifies implementing
         # the read timeout
@@ -472,7 +523,7 @@ class Serial(SerialBase):
                 if option.state is REQUESTED:
                     self.telnet_send_option(option.send_yes, option.option)
             # now wait until important options are negotiated
-            timeout = Timeout(self._network_timeout)
+            timeout = Timeout(self._command_response_timeout)
             while not timeout.expired():
                 time.sleep(0.05)    # prevent 100% CPU load
                 if sum(o.active for o in mandadory_options) == sum(o.state != INACTIVE for o in mandadory_options):
@@ -496,26 +547,46 @@ class Serial(SerialBase):
             self.close()
             raise
 
-    def _reconfigure_port(self):
+    def _reconfigure_port(self, config=None):
         """Set communication parameters on opened port."""
         if self._socket is None:
             raise SerialException("Can only operate on open ports")
 
+        # 设置读写超时
+        self._timeout = self._read_write_timeout
+        self._write_timeout = self._read_write_timeout
+
         # if self._timeout != 0 and self._interCharTimeout is not None:
             # XXX
 
-        if self._write_timeout is not None:
-            raise NotImplementedError('write_timeout is currently not supported')
-            # XXX
-
+        # 使用提供的配置或当前实例的配置
+        if config is None:
+            config = {
+                'baudrate': self._baudrate,
+                'bytesize': self._bytesize,
+                'parity': self._parity,
+                'stopbits': self._stopbits,
+                'xonxoff': self._xonxoff,
+                'rtscts': self._rtscts,
+                'dsrdtr': self._dsrdtr,
+            }
+        
         # Setup the connection
         # to get good performance, all parameter changes are sent first...
-        if not 0 < self._baudrate < 2 ** 32:
-            raise ValueError("invalid baudrate: {!r}".format(self._baudrate))
-        self._rfc2217_port_settings['baudrate'].set(struct.pack(b'!I', self._baudrate))
-        self._rfc2217_port_settings['datasize'].set(struct.pack(b'!B', self._bytesize))
-        self._rfc2217_port_settings['parity'].set(struct.pack(b'!B', RFC2217_PARITY_MAP[self._parity]))
-        self._rfc2217_port_settings['stopsize'].set(struct.pack(b'!B', RFC2217_STOPBIT_MAP[self._stopbits]))
+        if not 0 < config['baudrate'] < 2 ** 32:
+            raise ValueError("invalid baudrate: {!r}".format(config['baudrate']))
+        self._rfc2217_port_settings['baudrate'].set(struct.pack(b'!I', config['baudrate']))
+        self._rfc2217_port_settings['datasize'].set(struct.pack(b'!B', config['bytesize']))
+        self._rfc2217_port_settings['parity'].set(struct.pack(b'!B', RFC2217_PARITY_MAP[config['parity']]))
+        self._rfc2217_port_settings['stopsize'].set(struct.pack(b'!B', RFC2217_STOPBIT_MAP[config['stopbits']]))
+        
+        # 恢复流控设置
+        if config['rtscts']:
+            self.rfc2217_set_control(SET_CONTROL_USE_RTS_CTS)
+        elif config['xonxoff']:
+            self.rfc2217_set_control(SET_CONTROL_USE_XON_XOFF)
+        else:
+            self.rfc2217_set_control(SET_CONTROL_USE_NO_FLOW_CONTROL)
 
         # and now wait until parameters are active
         items = self._rfc2217_port_settings.values()
@@ -540,9 +611,123 @@ class Serial(SerialBase):
         else:
             self.rfc2217_set_control(SET_CONTROL_USE_NO_FLOW_CONTROL)
 
+    def _start_heartbeat(self):
+        """启动心跳检测线程"""
+        def heartbeat_loop():
+            while self.is_open:
+                try:
+                    # 发送 NOP 命令检测连接
+                    self._send_subnegotiation(TELNET_OPTION_RFC2217, b'\x00')  # NOP 命令
+                    
+                    if self.logger:
+                        self.logger.debug("Heartbeat sent successfully")
+                    
+                    time.sleep(self._heartbeat_interval)
+                except Exception as e:
+                    if self.logger:
+                        self.logger.warning(f"Heartbeat failed: {e}")
+                    
+                    # 心跳失败，尝试重连
+                    self._reconnect()
+                    break
+        
+        self._heartbeat_thread = threading.Thread(target=heartbeat_loop, daemon=True)
+        self._heartbeat_thread.start()
+    
+    def _start_idle_timer(self):
+        """启动空闲超时定时器线程"""
+        def idle_timer_loop():
+            while self.is_open:
+                current_time = time.time()
+                
+                if current_time - self._last_activity_time >= self._idle_timeout:
+                    if self.logger:
+                        self.logger.info(f"Idle timeout reached ({self._idle_timeout} seconds), closing connection")
+                    
+                    self.close()
+                    break
+                
+                time.sleep(1)  # 每秒检查一次
+        
+        self._idle_timer_thread = threading.Thread(target=idle_timer_loop, daemon=True)
+        self._idle_timer_thread.start()
+    
+    def _update_last_activity(self):
+        """更新最后活动时间，重置空闲定时器"""
+        self._last_activity_time = time.time()
+    
+    def _reconnect(self):
+        """执行重连操作"""
+        if self.logger:
+            self.logger.info("Initiating reconnect...")
+        
+        # 保存当前串口配置
+        saved_config = {
+            'baudrate': self.baudrate,
+            'bytesize': self.bytesize,
+            'parity': self.parity,
+            'stopbits': self.stopbits,
+            'xonxoff': self.xonxoff,
+            'rtscts': self.rtscts,
+            'dsrdtr': self.dsrdtr,
+        }
+        
+        # 保存控制信号状态
+        saved_control = {
+            'rts': self.rts,
+            'dtr': self.dtr,
+        }
+        
+        # 关闭当前连接
+        self.close()
+        
+        # 重置重连尝试计数器
+        self._reconnect_attempt = 0
+        
+        # 尝试重连
+        try:
+            self.open()
+            
+            if self.logger:
+                self.logger.info("Reconnect successful")
+            
+            # 恢复串口配置
+            self._reconfigure_port(saved_config)
+            
+            # 恢复控制信号状态
+            if self.logger:
+                self.logger.debug(f"Restoring control signals: {saved_control}")
+            
+            if saved_control['rts'] is not None:
+                self.rts = saved_control['rts']
+            if saved_control['dtr'] is not None:
+                self.dtr = saved_control['dtr']
+            
+            # 重新启动心跳和空闲定时器
+            if self._heartbeat_interval > 0:
+                self._start_heartbeat()
+            if self._idle_timeout > 0:
+                self._start_idle_timer()
+            
+        except Exception as e:
+            if self.logger:
+                self.logger.error(f"Reconnect failed: {e}")
+            raise
+    
     def close(self):
         """Close port"""
         self.is_open = False
+        
+        # 停止心跳线程
+        if self._heartbeat_thread:
+            self._heartbeat_thread.join(2)
+            self._heartbeat_thread = None
+        
+        # 停止空闲超时线程
+        if self._idle_timer_thread:
+            self._idle_timer_thread.join(2)
+            self._idle_timer_thread = None
+        
         if self._socket:
             try:
                 self._socket.shutdown(socket.SHUT_RDWR)
@@ -550,12 +735,15 @@ class Serial(SerialBase):
             except:
                 # ignore errors.
                 pass
+        
         if self._thread:
             self._thread.join(7)  # XXX more than socket timeout
             self._thread = None
             # in case of quick reconnects, give the server some time
             time.sleep(0.3)
+        
         self._socket = None
+        self._reconnect_attempt = 0
 
     def from_url(self, url):
         """\
@@ -582,6 +770,23 @@ class Serial(SerialBase):
                     self._poll_modem_state = True
                 elif option == 'timeout':
                     self._network_timeout = float(values[0])
+                # 新增的配置参数解析
+                elif option == 'connect_timeout':
+                    self._connect_timeout = float(values[0])
+                elif option == 'read_write_timeout':
+                    self._read_write_timeout = float(values[0])
+                elif option == 'command_response_timeout':
+                    self._command_response_timeout = float(values[0])
+                elif option == 'max_reconnect':
+                    self._max_reconnect_attempts = int(values[0])
+                elif option == 'reconnect_delay':
+                    self._reconnect_delay = float(values[0])
+                elif option == 'reconnect_strategy':
+                    self._reconnect_strategy = values[0]
+                elif option == 'heartbeat':
+                    self._heartbeat_interval = float(values[0])
+                elif option == 'idle_timeout':
+                    self._idle_timeout = float(values[0])
                 else:
                     raise ValueError('unknown option: {!r}'.format(option))
             if not 0 <= parts.port < 65536:
@@ -621,6 +826,9 @@ class Serial(SerialBase):
                 data += buf
                 if timeout.expired():
                     break
+            
+            # 更新最后活动时间
+            self._update_last_activity()
         except Queue.Empty:  # -> timeout
             pass
         return bytes(data)
@@ -635,9 +843,23 @@ class Serial(SerialBase):
             raise PortNotOpenError()
         with self._write_lock:
             try:
+                # 设置写超时
+                if self._write_timeout is not None:
+                    self._socket.settimeout(self._write_timeout)
+                
                 self._socket.sendall(to_bytes(data).replace(IAC, IAC_DOUBLED))
+                
+                # 恢复原来的超时设置
+                if self._write_timeout is not None:
+                    self._socket.settimeout(None)
+            except socket.timeout:
+                raise RFC2217TimeoutError("Write operation timed out")
             except socket.error as e:
                 raise SerialException("connection failed (socket error): {}".format(e))
+        
+        # 更新最后活动时间
+        self._update_last_activity()
+        
         return len(data)
 
     def reset_input_buffer(self):
@@ -873,7 +1095,7 @@ class Serial(SerialBase):
         """
         item = self._rfc2217_options['purge']
         item.set(value)  # transmit desired purge type
-        item.wait(self._network_timeout)  # wait for acknowledge from the server
+        item.wait(self._command_response_timeout)  # wait for acknowledge from the server
 
     def rfc2217_set_control(self, value):
         """transmit change of control line to remote"""
